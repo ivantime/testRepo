@@ -24,6 +24,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -97,15 +98,17 @@ def region_card(region: str, label: str, s: dict | None) -> str:
         return f"""
   <section class="card"><h2>{label}</h2>
     <p class="warn">The {label} scan failed on this run (the data source may have been
-    unavailable). It will be retried on the next scheduled run.</p></section>"""
+    unavailable). Press Refresh to try again.</p></section>"""
     hits = s["hits4"] + s["hits3"]
     meta = (f"{s['old_enough']} companies scanned ($50B+, listed 10+ years) &middot; "
             f"{len(s['hits4'])} at/below -4 &middot; {len(s['hits3'])} at/below -3")
-    if hits:
-        body = table(hits)
-    else:
-        body = ('<p class="none">No company is at or below its -3 line on a rising channel today. '
-                'Closest:</p>' + table(s["near"][:5]))
+    skipped = s.get("skipped_markets") or []
+    if skipped:
+        meta += (f'<br><span class="warn">Not reached this run: {esc(", ".join(skipped))} '
+                 f'&mdash; press Refresh to try again.</span>')
+    lead = "" if hits else ('<p class="none">No company is at or below its -3 line on a rising '
+                            'channel today. Next in line:</p>')
+    body = lead + table(hits + s["near"])
     return f"""
   <section class="card">
     <div class="ch"><h2>{label}</h2><a class="btn" href="{region}.html">Open {label} charts &rarr;</a></div>
@@ -130,7 +133,8 @@ def write_index(out: Path, summaries: dict[str, dict | None]) -> None:
          font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }}
   main {{ max-width:980px; margin:0 auto; padding:20px 16px 40px; }}
   h1 {{ font-size:22px; margin:0 0 4px; }}
-  .lead {{ color:var(--muted); margin:0 0 18px; }}
+  .lead {{ color:var(--muted); margin:0 0 6px; padding-left:20px; }}
+  .lead li {{ margin:2px 0; }} .lead b {{ color:var(--text); }}
   .card {{ background:var(--panel); border:1px solid var(--line); border-radius:10px;
           padding:14px 16px; margin-bottom:16px; }}
   .ch {{ display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }}
@@ -161,8 +165,14 @@ def write_index(out: Path, summaries: dict[str, dict | None]) -> None:
 </style></head>
 <body><main>
   <h1>Std Dev Channel: -3 / -4 hits</h1>
-  <p class="lead">Companies worth $50B+ and listed 10+ years whose price is at or below the
-  -3 or -4 standard-deviation line of a rising 2,500-day regression channel.</p>
+  <ul class="lead">
+    <li><b>$50B+</b> market cap</li>
+    <li>Listed <b>10+ years</b></li>
+    <li>At or below the <b>-3 / -4 STD</b> line (rising channel)</li>
+    <li><b>2,500-day</b> regression channel</li>
+  </ul>
+  <p class="meta">Up to 10 companies per region: -4 hits first, then -3 hits, then the rest by
+  position in the channel, lowest first (below regression, below +1, below +2, above +2).</p>
   <section class="card refresh">
     <div class="ch">
       <div><b>Last updated:</b> <span id="upd" data-ts="{updated_iso}">{updated}</span>
@@ -216,7 +226,14 @@ def main() -> None:
 
     out = (HERE / args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    summaries = {region: run_region(region, out, args.chart_near) for region, _ in REGIONS}
+    summaries = {}
+    for region, _ in REGIONS:
+        s = run_region(region, out, args.chart_near)
+        if s is None:                     # one retry after a short pause (Yahoo hiccups)
+            print(f"Retrying {region.upper()} in 30 seconds ...", flush=True)
+            time.sleep(30)
+            s = run_region(region, out, args.chart_near)
+        summaries[region] = s
     write_index(out, summaries)
     (out / ".nojekyll").write_text("", encoding="utf-8")
     print(f"\nSite written to {out}")

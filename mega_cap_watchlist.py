@@ -32,6 +32,7 @@ Data is delayed and for information only -- not financial advice.
 from __future__ import annotations
 
 import argparse
+import http.client
 import http.cookiejar
 import json
 import re
@@ -118,24 +119,28 @@ class Yahoo:
         self._fx: dict[str, float] = {"USD": 1.0}
         self._login()
 
-    def _open(self, url: str, data: dict | None = None, retries: int = 3):
+    def _open(self, url: str, data: dict | None = None, retries: int = 4):
         body = json.dumps(data).encode() if data is not None else None
         req = urllib.request.Request(url, data=body, headers={
             "User-Agent": UA, "Accept": "*/*",
             **({"Content-Type": "application/json"} if body else {}),
         })
         for attempt in range(retries):
+            last = attempt == retries - 1
             try:
                 with self.opener.open(req, timeout=30) as r:
                     return r.read().decode("utf-8")
             except urllib.error.HTTPError as e:
-                if e.code == 429 and attempt < retries - 1:   # rate limited
-                    time.sleep(2 * (attempt + 1))
+                # 429 = rate limited, 5xx = Yahoo having a moment -> wait and retry
+                if (e.code == 429 or e.code >= 500) and not last:
+                    time.sleep(3 * (attempt + 1))
                     continue
                 raise
-            except urllib.error.URLError:
-                if attempt < retries - 1:
-                    time.sleep(1)
+            except (urllib.error.URLError, TimeoutError, ConnectionError,
+                    http.client.HTTPException, OSError):
+                # slow or dropped connections (e.g. "The read operation timed out")
+                if not last:
+                    time.sleep(3 * (attempt + 1))
                     continue
                 raise
 
@@ -477,19 +482,28 @@ class SecEdgar:
         return out
 
 
+ASIA_CURRENCIES = {"jp": "JPY", "cn": "CNY", "hk": "HKD", "tw": "TWD",
+                   "kr": "KRW", "in": "INR", "sg": "SGD"}
+SKIPPED_MARKETS: list[str] = []      # Asian markets that could not be reached this run
+
+
 def build_asia(yh: Yahoo, min_cap: float) -> list[dict]:
     rows = []
+    SKIPPED_MARKETS.clear()
     for code, label in ASIA_REGIONS.items():
-        probe = yh.screen(q_eq("region", code), size=1)
-        if not probe:
-            continue
-        local_min = min_cap / yh.usd_per_unit(probe[0].get("currency", "USD"))
-        query = q_and(q_eq("region", code), q_gte("intradaymarketcap", local_min * 0.95))
-        for q in yh.screen_all(query, local_min):
-            if q.get("quoteType") == "EQUITY":
-                r = to_row(yh, q, label)
-                if r["mcap_usd"] >= min_cap and looks_valid(r, yh.usd_per_unit(r["currency"])):
-                    rows.append(r)
+        try:                        # one market failing must not stop the others
+            local_min = min_cap / yh.usd_per_unit(ASIA_CURRENCIES.get(code, "USD"))
+            query = q_and(q_eq("region", code), q_gte("intradaymarketcap", local_min * 0.95))
+            for q in yh.screen_all(query, local_min):
+                if q.get("quoteType") == "EQUITY":
+                    r = to_row(yh, q, label)
+                    if r["mcap_usd"] >= min_cap and looks_valid(r, yh.usd_per_unit(r["currency"])):
+                        rows.append(r)
+        except Exception as e:
+            SKIPPED_MARKETS.append(label)
+            print(f"  warning: skipped {label} -- {type(e).__name__}: {e}", flush=True)
+    if len(SKIPPED_MARKETS) == len(ASIA_REGIONS):
+        raise RuntimeError("Could not reach any Asian market on Yahoo Finance")
     return dedupe(rows)
 
 

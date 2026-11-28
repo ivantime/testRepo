@@ -201,7 +201,7 @@ def print_table(title: str, rows: list[dict]) -> None:
               f"{r['currency']:<4} {p(r['close']):>10} {p(L['+2']):>10} "
               f"{p(L['reg']):>10} {p(L['-3']):>10} {p(L['-4']):>10} {r['z']:>+6.2f} {trend:>9}  "
               f"{distance(r['close'], L['-3']):>12} {distance(r['close'], L['-4']):>12}  "
-              f"{r['status'] or '-'}")
+              f"{r.get('zone_label') or r['status'] or '-'}")
 
 
 def ask_region() -> str:
@@ -231,12 +231,13 @@ def main() -> None:
                     help="channel length in bars (same as the indicator's Length; default 2500)")
     ap.add_argument("--years", type=float, default=10, help="minimum years since listing")
     ap.add_argument("--interval", choices=["1d", "1wk"], default="1d", help="bar size")
-    ap.add_argument("--show", type=int, default=15, help="how many closest-to-(-3) names to list")
+    ap.add_argument("--show", type=int, default=10,
+                    help="how many companies to list and chart in total (hits first; default 10)")
     ap.add_argument("--sec-contact", default=os.environ.get("SEC_CONTACT", mcw.SEC_CONTACT))
     ap.add_argument("--no-sec", action="store_true", help="skip SEC market-cap verification")
     ap.add_argument("--no-chart", action="store_true", help="don't create the chart page")
     ap.add_argument("--chart-near", action="store_true",
-                    help="also chart the companies closest to -3 (not only the hits)")
+                    help="(kept for compatibility -- the chart now always shows the full ranked list)")
     ap.add_argument("--chart-file", default="channel_charts.html", help="chart page file name")
     ap.add_argument("--no-open", action="store_true", help="create the chart page but don't open it")
     ap.add_argument("--site-nav", action="store_true",
@@ -282,19 +283,45 @@ def main() -> None:
     # Only channels that are trending UP qualify.
     up = [r for r in rows if r["rising"]]
     down_hits = [r for r in rows if not r["rising"] and r["status"]]
-    # Ranking:
-    #   1. -4 hits before -3 hits (before not-yet stocks)
-    #   2. within a group: furthest BELOW its line first (closed below beats
-    #      only-touched-intraday; deeper beats shallower)
-    #   3. tie-break: larger market cap first
+    # Ranking -- by where the price sits in its channel, lowest band first:
+    #   at/below -4  >  at/below -3  >  between -3 and regression  >
+    #   between regression and +1  >  between +1 and +2  >  above +2
+    # Within the -4 / -3 bands: furthest % under the line first (closing below beats
+    # only touching it intraday). Other bands: lowest sigma first. Tie-break: market cap.
     def depth(r, line):        # % the close is below the line (negative = above it)
         lvl = r["levels"][line]
         return (1 - r["close"] / lvl) * 100 if lvl > 0 else float("-inf")
 
-    hits4 = sorted([r for r in up if "-4" in r["status"]],
-                   key=lambda r: (-depth(r, "-4"), -r["mcap_usd"]))
-    hits3 = sorted([r for r in up if "-3" in r["status"]],
-                   key=lambda r: (-depth(r, "-3"), -r["mcap_usd"]))
+    BANDS = [  # (upper line of the band, group heading, short status)
+        ("-4", "Hit -4 line", None),
+        ("-3", "Hit -3 line", None),
+        ("reg", "Between -3 and regression", "below reg"),
+        ("+1", "Between regression and +1", "below +1"),
+        ("+2", "Between +1 and +2", "below +2"),
+        ("+2", "Above +2", "above +2"),
+    ]
+
+    def band(r):
+        if "-4" in r["status"]:
+            return 0
+        if "-3" in r["status"]:
+            return 1
+        c, L = r["close"], r["levels"]
+        return 2 if c < L["reg"] else 3 if c < L["+1"] else 4 if c < L["+2"] else 5
+
+    def within_band(r):
+        # -4 / -3 hits: furthest % under the line first.
+        # Other bands: lowest in the channel first, measured in standard deviations
+        # (sigma), so wide and narrow channels are compared fairly.
+        b = band(r)
+        return -depth(r, BANDS[b][0]) if b <= 1 else r["z"]
+
+    ranked = sorted(up, key=lambda r: (band(r), within_band(r), -r["mcap_usd"]))
+    hits4 = [r for r in ranked if band(r) == 0]
+    hits3 = [r for r in ranked if band(r) == 1]
+    for r in ranked:
+        r["group"] = BANDS[band(r)][1]
+        r["zone_label"] = r["status"] or BANDS[band(r)][2]
     rank = 1
     for r in hits4 + hits3:
         r["rank"] = rank
@@ -311,13 +338,14 @@ def main() -> None:
         print_table(f"EXCLUDED: at/below -3 or -4 but the channel is trending DOWN "
                     f"-- {len(down_hits)} companies", down_hits)
 
-    # not there yet: the smallest drop needed to reach -3 first, then larger market cap
-    rest = sorted([r for r in up if not r["status"]],
-                  key=lambda r: (-depth(r, "-3"), -r["mcap_usd"]))[:args.show]
+    # the rest of the list (up to --show companies in total), in channel order
+    rest = [r for r in ranked if band(r) >= 2][:max(0, args.show - len(hits4) - len(hits3))]
     for r in rest:
         r["rank"] = rank
         rank += 1
-    print_table(f"CLOSEST TO THE -3 LINE (rising channels, not there yet)  -- top {len(rest)}", rest)
+    if rest:
+        print_table(f"NEXT IN LINE (rising channels, ranked by position in the channel) "
+                    f"-- {len(rest)} companies", rest)
 
     print(f"\nSigma = how many standard deviations the latest close is from the regression line.")
     print("To -3 / To -4 = 'fall X%' means the price must drop X% to reach that line; "
@@ -329,20 +357,10 @@ def main() -> None:
           + (f"; skipped (not enough history): {', '.join(skipped)}" if skipped else "") + ".")
     print("Information only -- not financial advice.")
 
-    # ---- chart page: one company at a time, picked from the list of hits ----
+    # ---- chart page: the same ranked list (hits first, then the rest) ----
     if not args.no_chart:
         import channel_chart
-        for r in hits4:
-            r["group"] = "Hit -4 line"
-        for r in hits3:
-            r["group"] = "Hit -3 line"
-        chart_rows = hits4 + hits3
-        if args.chart_near or not chart_rows:
-            label = ("Closest to -3 (not there yet)" if chart_rows
-                     else "No -3/-4 hits today -- closest to -3")
-            for r in rest:
-                r["group"] = label
-            chart_rows += rest
+        chart_rows = hits4 + hits3 + rest
         region_name = {"us": "US", "asia": "Asia", "both": "US + Asia"}[args.region]
         nav = None
         if args.site_nav:      # links between the pages of the GitHub Pages site
@@ -364,10 +382,12 @@ def main() -> None:
                     "cap": mcw.fmt_cap(r["mcap_usd"]) if r.get("mcap_usd") else "-",
                     "currency": r.get("currency", ""), "close": r["close"],
                     "m3": L["-3"], "m4": L["-4"], "sigma": round(r["z"], 2),
-                    "status": r["status"] or "", "to_m3": distance(r["close"], L["-3"]),
+                    "status": r.get("zone_label") or r["status"] or "",
+                    "to_m3": distance(r["close"], L["-3"]),
                     "to_m4": distance(r["close"], L["-4"])}
         summary = {"region": args.region, "scanned": len(rows),
                    "universe": len(universe), "old_enough": len(old_enough),
+                   "skipped_markets": list(mcw.SKIPPED_MARKETS) if args.region != "us" else [],
                    "hits4": [brief(r) for r in hits4], "hits3": [brief(r) for r in hits3],
                    "near": [brief(r) for r in rest]}
         with open(args.summary_json, "w", encoding="utf-8") as fh:

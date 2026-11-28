@@ -1,0 +1,135 @@
+//@version=5
+// Standard Deviation Channel -- 5 lines: +2, +1, regression, -3, -4
+// Same maths as channel_scan.py. Defaults = Length 2500 bars on a Daily chart
+// (~10 years), Source close, lines at +2 / +1 / regression / -3 / -4 std devs.
+indicator("Std Dev Channel (+2 / +1 / Reg / -3 / -4)", shorttitle="SD Chn 5", overlay=true, max_bars_back=5000, max_lines_count=10)
+
+// ---------------- Inputs ----------------
+g_len = "Length"
+lenInput  = input.int(2500, "Length (bars)", minval=2, maxval=5000, group=g_len)
+useYears  = input.bool(false, "Use last N years instead of Length", group=g_len)
+years     = input.float(10.0, "Years", minval=0.5, step=0.5, group=g_len)
+src       = input.source(close, "Source", group=g_len)
+
+g_mult = "Line multipliers (standard deviations)"
+mTop  = input.float( 2.0, "Top line",      group=g_mult)
+mUp   = input.float( 1.0, "Upper line",    group=g_mult)
+mLow  = input.float(-3.0, "Lower line",    group=g_mult)
+mBot  = input.float(-4.0, "Bottom line",   group=g_mult)
+
+g_col = "Colors"
+cTop = input.color(color.green,  "Top (+2)",   group=g_col)
+cUp  = input.color(color.blue,   "Upper (+1)", group=g_col)
+cReg = input.color(color.gray,   "Regression", group=g_col)
+cLow = input.color(color.orange, "Lower (-3)", group=g_col)
+cBot = input.color(color.red,    "Bottom (-4)",group=g_col)
+
+g_vis = "Visual"
+exl       = input.bool(false, "Extend lines left",  group=g_vis)
+exr       = input.bool(true,  "Extend lines right", group=g_vis)
+showFill  = input.bool(true,  "Shade channel",      group=g_vis)
+showTable = input.bool(true,  "Show info table",    group=g_vis)
+exs = exl and exr ? extend.both : exl ? extend.left : exr ? extend.right : extend.none
+
+// ---------------- Length: bars in the last N years ----------------
+cutoff = timenow - int(years * 365.25 * 86400000)
+var int firstBar = na
+if na(firstBar) and time >= cutoff
+    firstBar := bar_index
+yearsLen  = na(firstBar) ? 0 : bar_index - firstBar + 1
+wanted    = math.min(5000, useYears ? yearsLen : lenInput)
+length    = math.min(wanted, bar_index + 1)             // can't use more bars than the chart has
+shortData = useYears ? (bar_index + 1 <= yearsLen) : (bar_index + 1 < lenInput)   // history too short
+
+// ---------------- Regression (same as original script) ----------------
+calc(series float s, int len) =>
+    float slope = na
+    float intercept = na
+    float sd = na
+    if barstate.islast and len > 1
+        sumX = 0.0, sumY = 0.0, sumX2 = 0.0, sumXY = 0.0
+        for i = 0 to len - 1
+            v = s[i]
+            per = i + 1.0
+            sumX += per
+            sumY += v
+            sumX2 += per * per
+            sumXY += v * per
+        slope := (len * sumXY - sumX * sumY) / (len * sumX2 - sumX * sumX)
+        avg = sumY / len
+        intercept := avg - slope * sumX / len + slope
+        acc = 0.0
+        val = intercept
+        for j = 0 to len - 1
+            d = s[j] - val
+            acc += d * d
+            val += slope
+        sd := math.sqrt(acc / (len - 1))
+    [slope, intercept, sd]
+
+max_bars_back(src, 5000)
+[slope, endP, sd] = calc(src, length)
+startP = endP + slope * (length - 1)
+
+// ---------------- Drawing ----------------
+upd(line ln, int x1, float y1, int x2, float y2, color c, string st, int w) =>
+    line l = ln
+    if na(l)
+        l := line.new(x1, y1, x2, y2, extend=exs, color=c, style=st, width=w)
+    else
+        line.set_xy1(l, x1, y1)
+        line.set_xy2(l, x2, y2)
+    l
+
+var line lTop = na
+var line lUp  = na
+var line lReg = na
+var line lLow = na
+var line lBot = na
+var bool filled = false
+
+lvlTop = endP + mTop * sd
+lvlUp  = endP + mUp  * sd
+lvlLow = endP + mLow * sd
+lvlBot = endP + mBot * sd
+
+if barstate.islast and not na(sd)
+    x1 = bar_index - length + 1
+    lTop := upd(lTop, x1, startP + mTop * sd, bar_index, lvlTop, cTop, line.style_dashed, 1)
+    lUp  := upd(lUp,  x1, startP + mUp  * sd, bar_index, lvlUp,  cUp,  line.style_dashed, 1)
+    lReg := upd(lReg, x1, startP,              bar_index, endP,   cReg, line.style_solid,  1)
+    lLow := upd(lLow, x1, startP + mLow * sd, bar_index, lvlLow, cLow, line.style_dashed, 2)
+    lBot := upd(lBot, x1, startP + mBot * sd, bar_index, lvlBot, cBot, line.style_dashed, 2)
+    if showFill and not filled
+        linefill.new(lTop, lUp,  color.new(cTop, 92))
+        linefill.new(lUp,  lReg, color.new(cUp,  92))
+        linefill.new(lReg, lLow, color.new(cLow, 94))
+        linefill.new(lLow, lBot, color.new(cBot, 90))
+        filled := true
+
+// ---------------- Info table ----------------
+var table info = table.new(position.top_right, 2, 9, bgcolor=color.new(color.black, 20), border_width=1)
+if showTable and barstate.islast and not na(sd)
+    z = (close - endP) / sd
+    status = close <= lvlBot ? "BELOW -4" : low <= lvlBot ? "TOUCHED -4" :
+             close <= lvlLow ? "BELOW -3" : low <= lvlLow ? "TOUCHED -3" : "above -3"
+    stCol = str.contains(status, "-4") ? color.red : str.contains(status, "-3") ? color.orange : color.gray
+    table.cell(info, 0, 0, "Bars / years", text_color=color.white)
+    table.cell(info, 1, 0, str.tostring(length) + (shortData ? "  (short history!)" : ""), text_color=shortData ? color.yellow : color.white)
+    table.cell(info, 0, 1, "+2",  text_color=cTop), table.cell(info, 1, 1, str.tostring(lvlTop, format.mintick), text_color=cTop)
+    table.cell(info, 0, 2, "+1",  text_color=cUp),  table.cell(info, 1, 2, str.tostring(lvlUp,  format.mintick), text_color=cUp)
+    table.cell(info, 0, 3, "Reg", text_color=cReg), table.cell(info, 1, 3, str.tostring(endP,   format.mintick), text_color=cReg)
+    table.cell(info, 0, 4, "-3",  text_color=cLow), table.cell(info, 1, 4, str.tostring(lvlLow, format.mintick), text_color=cLow)
+    table.cell(info, 0, 5, "-4",  text_color=cBot), table.cell(info, 1, 5, str.tostring(lvlBot, format.mintick), text_color=cBot)
+    table.cell(info, 0, 6, "Sigma", text_color=color.white), table.cell(info, 1, 6, str.tostring(z, "#.##"), text_color=color.white)
+    table.cell(info, 0, 7, "Status", text_color=color.white), table.cell(info, 1, 7, status, text_color=stCol)
+    trendUp = endP > startP
+    table.cell(info, 0, 8, "Trend", text_color=color.white)
+    table.cell(info, 1, 8, trendUp ? "UP (qualifies)" : "DOWN (does not qualify)", text_color=trendUp ? color.lime : color.red)
+
+// ---------------- Alerts (evaluated on the live bar) ----------------
+// -3 / -4 alerts only fire when the channel is trending UP
+rising = endP > startP
+alertcondition(barstate.islast and rising and low <= lvlLow, "Touched -3 line (rising channel)", "{{ticker}} touched the -3 std-dev line of a rising channel")
+alertcondition(barstate.islast and rising and low <= lvlBot, "Touched -4 line (rising channel)", "{{ticker}} touched the -4 std-dev line of a rising channel")
+alertcondition(barstate.islast and close >= lvlTop, "Reached +2 line", "{{ticker}} reached the +2 std-dev line")

@@ -1,0 +1,7 @@
+# Python cache
+__pycache__/
+*.pyc
+
+# Built by build_site.py / the scripts -- GitHub Actions rebuilds these
+site/
+channel_charts.html

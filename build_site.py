@@ -5,12 +5,16 @@ Builds the GitHub Pages site into ./site:
     site/us.html      interactive charts for the US hits
     site/asia.html    interactive charts for the Asia hits
     site/us.json, site/asia.json   the raw summaries behind the home page
+    site/data/index.json           search list (every scanned company, both regions)
+    site/data/<TICKER>.json        candles + channel for one company (loaded by the search box)
 
 Rules (same as running channel_chart.py locally):
   companies worth US$50B+, listed 10+ years, at or below the -3 / -4 line of a
   2500-bar rising regression channel (source = close).
 
-Run locally to preview:   python build_site.py           then open site/index.html
+Run locally to preview:   python build_site.py
+                          cd site && python -m http.server    then open http://localhost:8000
+(the search box needs the http server; opening index.html directly can't load data files)
 GitHub Actions runs this automatically (see .github/workflows/update-pages.yml).
 
 Standard library only -- no installs. Information only, not financial advice.
@@ -28,6 +32,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from channel_chart import SEARCH_CSS, SEARCH_JS
+
 HERE = Path(__file__).resolve().parent
 REGIONS = [("us", "US"), ("asia", "Asia")]
 
@@ -38,7 +44,8 @@ def run_region(region: str, out: Path, chart_near: bool) -> dict | None:
     cmd = [sys.executable, str(HERE / "channel_scan.py"), "--region", region,
            "--no-open", "--site-nav",
            "--chart-file", str(out / f"{region}.html"),
-           "--summary-json", str(summary)]
+           "--summary-json", str(summary),
+           "--data-dir", str(out / "data"), "--search-index", "data/index.json"]
     if chart_near:
         cmd.append("--chart-near")
     env = os.environ.copy()
@@ -118,6 +125,12 @@ def region_card(region: str, label: str, s: dict | None) -> str:
 
 
 def write_index(out: Path, summaries: dict[str, dict | None]) -> None:
+    # search list: every scanned company of both regions
+    index = [e for s in summaries.values() if s for e in s.get("index", [])]
+    (out / "data").mkdir(exist_ok=True)
+    (out / "data" / "index.json").write_text(json.dumps(index, separators=(",", ":")),
+                                             encoding="utf-8")
+    n_index = len(index)
     now = datetime.now(timezone.utc)
     updated = now.strftime("%Y-%m-%d %H:%M UTC")
     updated_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -157,6 +170,9 @@ def write_index(out: Path, summaries: dict[str, dict | None]) -> None:
   .t4 {{ background:#7f1d1d; color:#fecaca; }} .t3 {{ background:#78350f; color:#fde68a; }}
   .t0 {{ background:#283044; color:var(--muted); }}
   footer {{ color:var(--muted); font-size:12px; }}
+  .srch {{ margin:12px 0 16px; }}
+  .srch .meta {{ margin:5px 2px 0; }}
+{SEARCH_CSS}
   @media (max-width: 600px) {{
     .hide-s {{ display:none; }}
     .nm {{ max-width:140px; }}
@@ -165,6 +181,13 @@ def write_index(out: Path, summaries: dict[str, dict | None]) -> None:
 </style></head>
 <body><main>
   <h1>Std Dev Channel: -3 / -4 hits</h1>
+  <div class="srch">
+    <input id="q" type="search" placeholder="Search any company or ticker, e.g. Intuit Inc. or INTU"
+           autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Search company or ticker">
+    <p class="meta">Opens its candlestick chart with the +2 / +1 / regression / -3 / -4 lines.
+      Covers every company scanned ({n_index} companies: $50B+, listed 10+ years).</p>
+  </div>
+  <div class="sres" id="sres" hidden></div>
   <ul class="lead">
     <li><b>$50B+</b> market cap</li>
     <li>Listed <b>10+ years</b></li>
@@ -189,6 +212,13 @@ def write_index(out: Path, summaries: dict[str, dict | None]) -> None:
   (US market caps checked against SEC filings). Information only &mdash; not financial advice.</p></footer>
 </main>
 <script>
+{SEARCH_JS}
+  // search box: open the company on its region's chart page
+  setupSearch({{input: document.getElementById("q"), results: document.getElementById("sres"),
+               indexUrl: "data/index.json",
+               onPick: e => {{ location.href = (e.r === "asia" ? "asia" : "us") + ".html?s=" +
+                                               encodeURIComponent(e.s); }} }});
+
   // "x hours ago", in the viewer's own time
   const upd = document.getElementById("upd"), ts = new Date(upd.dataset.ts);
   upd.textContent = ts.toLocaleString();

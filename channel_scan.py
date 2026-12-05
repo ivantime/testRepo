@@ -243,6 +243,12 @@ def main() -> None:
     ap.add_argument("--site-nav", action="store_true",
                     help="add Home / US / Asia links (used when building the GitHub Pages site)")
     ap.add_argument("--summary-json", help="also write a short JSON summary of the results here")
+    ap.add_argument("--data-dir",
+                    help="write one chart-data JSON per scanned company here (for the search box); "
+                         "the search list goes into --summary-json as 'index'")
+    ap.add_argument("--search-index",
+                    help="URL of the search list, relative to the chart page (e.g. data/index.json); "
+                         "adds the search box to the chart page")
     args = ap.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -322,6 +328,10 @@ def main() -> None:
     for r in ranked:
         r["group"] = BANDS[band(r)][1]
         r["zone_label"] = r["status"] or BANDS[band(r)][2]
+    for r in rows:             # falling channels: labelled for the search box only
+        if not r["rising"]:
+            r["group"] = "Falling channel (excluded)"
+            r["zone_label"] = f"{r['status']} · falling" if r["status"] else "falling channel"
     rank = 1
     for r in hits4 + hits3:
         r["rank"] = rank
@@ -371,8 +381,15 @@ def main() -> None:
             chart_rows, args.chart_file, f"{region_name}: -3 / -4 hits",
             f"${args.min_cap:g}B+, {args.years:g}+ yrs listed, length {args.length} "
             f"{args.interval} bars, source close, rising channels only",
-            open_browser=not args.no_open, nav=nav)
+            open_browser=not args.no_open, nav=nav, search=args.search_index)
         print(f"\nChart page ({len(chart_rows)} companies): {out}")
+
+    # ---- per-company chart data for the search box (every scanned company) ----
+    search_index = []
+    if args.data_dir:
+        import channel_chart
+        search_index = channel_chart.write_data_dir(rows, args.data_dir, args.region)
+        print(f"Search data: {len(search_index)} companies written to {args.data_dir}")
 
     # ---- small JSON summary (used by build_site.py for the home page) ----
     if args.summary_json:
@@ -389,7 +406,8 @@ def main() -> None:
                    "universe": len(universe), "old_enough": len(old_enough),
                    "skipped_markets": list(mcw.SKIPPED_MARKETS) if args.region != "us" else [],
                    "hits4": [brief(r) for r in hits4], "hits3": [brief(r) for r in hits3],
-                   "near": [brief(r) for r in rest]}
+                   "near": [brief(r) for r in rest],
+                   "index": search_index}
         with open(args.summary_json, "w", encoding="utf-8") as fh:
             json.dump(summary, fh, indent=1)
 

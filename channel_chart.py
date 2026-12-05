@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import webbrowser
 from datetime import datetime, timezone
@@ -88,15 +89,41 @@ def _payload(r: dict) -> dict:
     }
 
 
+def data_file(symbol: str) -> str:
+    """File name of one company's chart data, e.g. 'INTU.json', '7203.T.json'.
+    The search box in the page uses the same rule (fileFor)."""
+    return re.sub(r"[^A-Za-z0-9.\-]", "_", symbol) + ".json"
+
+
+def write_data_dir(rows: list[dict], folder: str | os.PathLike, region: str = "") -> list[dict]:
+    """Write one JSON file per company (candles + channel) into `folder`, for the
+    search box. Returns the search-list entries for these companies."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    index = []
+    for r in rows:
+        if not r.get("ohlc"):
+            continue
+        f = data_file(r["symbol"])
+        (folder / f).write_text(json.dumps(_payload(r), separators=(",", ":")), encoding="utf-8")
+        index.append({"s": r["symbol"], "n": r.get("name") or r.get("chart_name") or r["symbol"],
+                      "f": f, "r": region, "z": round(r["z"], 2),
+                      "st": r.get("zone_label") or r.get("status") or "", "up": bool(r.get("rising"))})
+    return index
+
+
 def write_html(rows: list[dict], path: str | os.PathLike, title: str,
                subtitle: str = "", open_browser: bool = True,
-               nav: list[dict] | None = None) -> str:
+               nav: list[dict] | None = None, search: str | None = None) -> str:
     """nav: optional links shown above the list, e.g.
-    [{"label": "Home", "href": "index.html"}, {"label": "US", "href": "us.html", "active": True}]"""
+    [{"label": "Home", "href": "index.html"}, {"label": "US", "href": "us.html", "active": True}]
+    search: URL of the search list (e.g. "data/index.json"); adds the search box."""
     items = [_payload(r) for r in rows if r.get("ohlc")]
     data = {"title": title, "subtitle": subtitle, "mults": LINE_MULTS, "nav": nav or [],
+            "search": search,
             "generated": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), "items": items}
-    html = TEMPLATE.replace("__DATA__", json.dumps(data, separators=(",", ":")))
+    html = TEMPLATE.replace("__SEARCH_CSS__", SEARCH_CSS).replace("__SEARCH_JS__", SEARCH_JS)
+    html = html.replace("__DATA__", json.dumps(data, separators=(",", ":")))
     html = html.replace("__TITLE__", title.replace("<", "&lt;"))
     out = Path(path).resolve()
     out.write_text(html, encoding="utf-8")
@@ -167,6 +194,110 @@ def main() -> None:
 
 
 # --------------------------------------------------------------------------
+# Search box (shared by the chart pages and the site's home page)
+# --------------------------------------------------------------------------
+
+SEARCH_CSS = r"""
+  .srch input { width:100%; background:#0f1320; color:var(--text); border:1px solid var(--line);
+                border-radius:8px; padding:8px 10px; font:inherit; font-size:14px; outline:none; }
+  .srch input:focus { border-color:#2962ff; }
+  .sres { position:fixed; z-index:50; background:#1b2030; border:1px solid var(--line); border-radius:8px;
+          max-height:min(360px, 60vh); overflow-y:auto; box-shadow:0 8px 24px rgba(0,0,0,.5); }
+  .sres[hidden] { display:none; }
+  .sr-it { display:flex; align-items:baseline; gap:8px; padding:7px 10px; cursor:pointer;
+           border-top:1px solid #222838; font-size:13px; }
+  .sr-it:first-child { border-top:none; }
+  .sr-it.on, .sr-it:hover { background:#2a3350; }
+  .sr-it b { white-space:nowrap; }
+  .sr-nm { color:var(--muted); flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .sr-r { color:var(--muted); font-size:11px; white-space:nowrap; }
+  .sr-msg { padding:9px 10px; color:var(--muted); font-size:12px; }
+  .sres .tag { font-size:10px; padding:1px 6px; border-radius:9px; font-weight:600; white-space:nowrap; }
+  .sres .t4 { background:#7f1d1d; color:#fecaca; } .sres .t3 { background:#78350f; color:#fde68a; }
+  .sres .t0 { background:#283044; color:var(--muted); }
+"""
+
+SEARCH_JS = r"""
+// ---------- search box: company name or ticker, e.g. "Intuit Inc." / "INTU" ----------
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c =>
+  ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const fileFor = s => s.replace(/[^A-Za-z0-9.\-]/g, "_") + ".json";      // same rule as data_file()
+const norm = s => String(s || "").normalize("NFKD").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+const REGION_LABEL = {us: "US", asia: "Asia"};
+function searchIndex(index, q) {
+  // "Intuit.Inc", "intuit inc" and "INTU" all match Intuit Inc. (INTU);
+  // "7203" matches 7203.T. Best matches first: ticker, then name start, then anywhere.
+  const nq = norm(q); if (!nq) return [];
+  const out = [];
+  for (const e of index) {
+    const s = norm(e.s), base = norm(e.s.split(".")[0]), n = norm(e.n);
+    const sc = s === nq || base === nq ? 0 : s.startsWith(nq) ? 1 : n.startsWith(nq) ? 2
+             : n.includes(nq) ? 3 : s.includes(nq) ? 4 : -1;
+    if (sc >= 0) out.push([sc, e]);
+  }
+  out.sort((x, y) => x[0] - y[0] || x[1].s.localeCompare(y[1].s));
+  return out.slice(0, 15).map(x => x[1]);
+}
+function setupSearch(opt) {        // {input, results, indexUrl, onPick(entry)}
+  const inp = opt.input, box = opt.results;
+  let index = null, err = null, hits = [], act = -1;
+  const ready = fetch(opt.indexUrl, {cache: "no-cache"})
+    .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
+    .then(j => (index = j))
+    .catch(() => { err = location.protocol === "file:"
+      ? "Search works on the published site. To try it locally run  python -m http.server  in the site folder."
+      : "The search list could not be loaded. Reload the page, or press Refresh to rebuild the site."; return null; });
+  const place = () => {
+    const r = inp.getBoundingClientRect(), w = Math.max(r.width, Math.min(380, innerWidth - 16));
+    box.style.left = Math.max(8, Math.min(r.left, innerWidth - w - 8)) + "px";
+    box.style.top = (r.bottom + 3) + "px"; box.style.width = w + "px";
+  };
+  const tag = st => st.includes("-4") ? "t4" : st.includes("-3") ? "t3" : "t0";
+  function show() {
+    const q = inp.value.trim();
+    if (!q) { box.hidden = true; hits = []; return; }
+    place(); box.hidden = false;
+    if (err) { box.innerHTML = `<div class="sr-msg">${esc(err)}</div>`; return; }
+    if (!index) { box.innerHTML = `<div class="sr-msg">Loading the company list…</div>`; return; }
+    hits = searchIndex(index, q); act = hits.length ? 0 : -1;
+    box.innerHTML = hits.length ? hits.map((e, i) =>
+      `<div class="sr-it${i === act ? " on" : ""}" data-i="${i}"><b>${esc(e.s)}</b>` +
+      `<span class="sr-nm">${esc(e.n)}</span>` +
+      `<span class="tag ${tag(e.st)}">${esc(e.st || "σ " + e.z.toFixed(2))}</span>` +
+      `<span class="sr-r">${esc(REGION_LABEL[e.r] || e.r || "")}</span></div>`).join("")
+      : `<div class="sr-msg">No match among the ${index.length} scanned companies
+         ($50B+, listed 10+ years).</div>`;
+  }
+  function pick(i) {
+    const e = hits[i]; if (!e) return;
+    box.hidden = true; inp.value = ""; inp.blur(); opt.onPick(e);
+  }
+  inp.addEventListener("input", show);
+  inp.addEventListener("focus", show);
+  inp.addEventListener("keydown", e => {
+    e.stopPropagation();
+    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && hits.length) {
+      e.preventDefault();
+      act = (act + (e.key === "ArrowDown" ? 1 : -1) + hits.length) % hits.length;
+      const els = box.querySelectorAll(".sr-it");
+      els.forEach((el, i) => el.classList.toggle("on", i === act));
+      els[act].scrollIntoView({block: "nearest"});
+    } else if (e.key === "Enter") { e.preventDefault(); pick(act < 0 ? 0 : act); }
+    else if (e.key === "Escape") { box.hidden = true; inp.blur(); }
+  });
+  box.addEventListener("mousedown", e => {
+    const it = e.target.closest(".sr-it");
+    e.preventDefault(); if (it) pick(+it.dataset.i);
+  });
+  inp.addEventListener("blur", () => setTimeout(() => { box.hidden = true; }, 150));
+  window.addEventListener("resize", () => { if (!box.hidden) place(); });
+  ready.then(() => { if (document.activeElement === inp) show(); });
+  return ready;
+}
+"""
+
+
+# --------------------------------------------------------------------------
 # HTML page (canvas chart, no external libraries)
 # --------------------------------------------------------------------------
 
@@ -213,6 +344,15 @@ TEMPLATE = r"""<!doctype html>
            border:1px solid var(--line); border-radius:14px; }
   #nav a.on { background:#2962ff; border-color:#2962ff; color:#fff; }
   canvas { touch-action:none; }
+  .srch { position:sticky; top:0; z-index:5; background:var(--panel); padding:12px 14px 10px;
+          border-bottom:1px solid var(--line); }
+  .srch[hidden] { display:none; }
+  .srch .smsg { color:var(--muted); font-size:11px; margin-top:5px; }
+  .srch .smsg:empty { display:none; }
+  .srch .smsg.err { color:#fca5a5; }
+  .item .x { color:var(--muted); cursor:pointer; padding:0 2px; font-weight:400; }
+  .item .x:hover { color:var(--text); }
+__SEARCH_CSS__
   /* ---- phones / narrow screens: list on top, chart below ---- */
   @media (max-width: 820px) {
     #app { grid-template-columns:1fr; grid-template-rows:auto 1fr; height:100vh; height:100dvh; }
@@ -220,6 +360,7 @@ TEMPLATE = r"""<!doctype html>
     #side h1 { font-size:14px; margin:8px 12px 0; }
     #side .sub { margin:0 12px 6px; font-size:11px; }
     #nav { margin:8px 12px 0; }
+    .srch { padding:8px 12px 6px; }
     .grp { padding:6px 12px 3px; }
     .item { padding:6px 12px; }
     .help { margin:6px 12px 8px; }
@@ -233,7 +374,14 @@ TEMPLATE = r"""<!doctype html>
   }
 </style></head>
 <body><div id="app">
-  <aside id="side"><nav id="nav"></nav><h1 id="ttl"></h1><div class="sub" id="sub"></div><div id="list"></div>
+  <aside id="side">
+    <div class="srch" id="srch" hidden>
+      <input id="q" type="search" placeholder="Search name or ticker, e.g. INTU"
+             autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Search company or ticker">
+      <div class="smsg" id="smsg"></div>
+    </div>
+    <div class="sres" id="sres" hidden></div>
+    <nav id="nav"></nav><h1 id="ttl"></h1><div class="sub" id="sub"></div><div id="list"></div>
     <div class="help">Zoom: mouse wheel or pinch &middot; pan: drag &middot; details: hover or tap &middot;
     reset: double-click or double-tap<br>
     Information only &mdash; not financial advice.</div></aside>
@@ -243,6 +391,7 @@ TEMPLATE = r"""<!doctype html>
 </div>
 <script>
 const DATA = __DATA__;
+__SEARCH_JS__
 const LINES = [
   {key:"+2",  m:2,  col:"#22c55e", w:1.2, dash:[6,4]},
   {key:"+1",  m:1,  col:"#3b82f6", w:1.2, dash:[6,4]},
@@ -272,28 +421,76 @@ const navEl = document.getElementById("nav");
 document.getElementById("ttl").textContent = DATA.title;
 document.getElementById("sub").textContent = DATA.subtitle + " · " + DATA.generated;
 const list = document.getElementById("list");
-let lastGroup = null;
-DATA.items.forEach((d, i) => {
-  if (d.group && d.group !== lastGroup) {
-    const g = document.createElement("div");
-    g.className = "grp"; g.textContent = d.group;
-    list.appendChild(g); lastGroup = d.group;
+function renderList() {
+  list.innerHTML = "";
+  let lastGroup = null;
+  DATA.items.forEach((d, i) => {
+    if (d.group && d.group !== lastGroup) {
+      const g = document.createElement("div");
+      g.className = "grp"; g.textContent = d.group;
+      list.appendChild(g); lastGroup = d.group;
+    }
+    const el = document.createElement("div");
+    el.className = "item" + (i === cur ? " sel" : "");
+    el.innerHTML = `<div class="top"><span>${d.rank ? "#" + d.rank + " " : ""}${esc(d.sym)}</span>
+      <span><span class="tag ${tagFor(d.status)}">${esc(d.status || ("σ " + d.z.toFixed(2)))}</span>` +
+      (d.searched ? ` <span class="x" title="Remove from list">✕</span>` : "") + `</span></div>
+      <div class="nm">${esc(d.name)}</div>`;
+    el.onclick = ev => { if (ev.target.classList.contains("x")) removeSearched(i); else select(i); };
+    el.dataset.idx = i;
+    list.appendChild(el);
+  });
+}
+renderList();
+
+// ---------- search: load any scanned company and draw its chart ----------
+const MAX_SEARCHED = 10;
+const smsg = document.getElementById("smsg");
+const DATA_BASE = (DATA.search || "").replace(/[^/]*$/, "");       // "data/index.json" -> "data/"
+async function openSym(sym, file) {
+  smsg.className = "smsg"; smsg.textContent = "";
+  let i = DATA.items.findIndex(d => d.sym === sym);
+  if (i < 0) {
+    smsg.textContent = `Loading ${sym} …`;
+    try {
+      const r = await fetch(DATA_BASE + (file || fileFor(sym)), {cache: "no-cache"});
+      if (!r.ok) throw new Error(r.status);
+      const d = await r.json();
+      d.searched = true; d.rank = null; d.group = "Search results";
+      if (!d.rising) d.status = d.status ? d.status + " · falling" : "falling channel";
+      DATA.items.unshift(d);
+      // keep at most MAX_SEARCHED searched companies at the top of the list
+      const extra = DATA.items.filter(x => x.searched).slice(MAX_SEARCHED);
+      DATA.items = DATA.items.filter(x => !extra.includes(x));
+      i = 0; smsg.textContent = "";
+    } catch (e) {
+      smsg.className = "smsg err";
+      smsg.textContent = location.protocol === "file:"
+        ? "Search works on the published site (or run  python -m http.server  in the site folder)."
+        : `Could not load ${sym}. It may not be in this scan; press Refresh on the home page to rebuild.`;
+      return false;
+    }
   }
-  const el = document.createElement("div");
-  el.className = "item";
-  el.innerHTML = `<div class="top"><span>${d.rank ? "#" + d.rank + " " : ""}${d.sym}</span>
-    <span class="tag ${tagFor(d.status)}">${d.status || ("σ " + d.z.toFixed(2))}</span></div>
-    <div class="nm">${d.name}</div>`;
-  el.onclick = () => select(i);
-  el.dataset.idx = i;
-  list.appendChild(el);
-});
+  cur = i; renderList(); select(i);
+  const el = list.querySelector(".item.sel"); if (el) el.scrollIntoView({block: "nearest"});
+  return true;
+}
+function removeSearched(i) {
+  const wasCur = i === cur;
+  DATA.items.splice(i, 1);
+  if (i < cur) cur--;
+  cur = Math.min(cur, DATA.items.length - 1);
+  renderList();
+  if (DATA.items.length) select(wasCur ? Math.min(i, DATA.items.length - 1) : cur);
+  else { document.getElementById("head").textContent = "No companies to chart."; draw(); }
+}
 function select(i) {
   cur = i;
+  if (DATA.search && DATA.items[i]) history.replaceState(null, "", "?s=" + encodeURIComponent(DATA.items[i].sym));
   list.querySelectorAll(".item").forEach(el => el.classList.toggle("sel", +el.dataset.idx === i));
   const d = DATA.items[i], L = d.levels;
   document.getElementById("head").innerHTML =
-    `<span class="big">${d.name} (${d.sym})</span>` +
+    `<span class="big">${esc(d.name)} (${esc(d.sym)})</span>` +
     `<span><span class="k">Cap</span> ${d.cap}</span>` +
     `<span><span class="k">Close</span> ${fmt(d.close)} ${d.cur}</span>` +
     `<span><span class="k">σ</span> ${d.z.toFixed(2)}</span>` +
@@ -429,6 +626,7 @@ function draw() {
 // ---------- interaction ----------
 cv.addEventListener("wheel", e => {
   e.preventDefault();
+  if (!DATA.items[cur]) return;
   const d = DATA.items[cur], n = d.c.length, W = wrap.clientWidth - 78, [a, b] = view;
   const c = a + e.offsetX / W * (b - a), f = e.deltaY > 0 ? 1.15 : 1 / 1.15;
   let na = c - (c - a) * f, nb = c + (b - c) * f;
@@ -455,6 +653,7 @@ cv.addEventListener("pointerdown", e => {
 });
 cv.addEventListener("pointermove", e => {
   if (pts.has(e.pointerId)) pts.set(e.pointerId, {x: e.offsetX, y: e.offsetY});
+  if (!DATA.items[cur]) return;
   const W = wrap.clientWidth - 78, n = DATA.items[cur].c.length;
   if (pinch && pts.size >= 2) {
     const [p1, p2] = [...pts.values()], dist = Math.max(10, Math.abs(p1.x - p2.x));
@@ -490,6 +689,8 @@ cv.addEventListener("dblclick", reset);
 window.addEventListener("resize", draw);
 if (window.ResizeObserver) new ResizeObserver(() => draw()).observe(wrap);
 document.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT") return;              // typing in the search box
+  if (e.key === "/" && DATA.search) { e.preventDefault(); document.getElementById("q").focus(); return; }
   if (e.key === "ArrowDown" && cur < DATA.items.length - 1) select(cur + 1);
   if (e.key === "ArrowUp" && cur > 0) select(cur - 1);
 });
@@ -498,7 +699,17 @@ function savePng() {
   const a = document.createElement("a"); a.download = DATA.items[cur].sym + "_channel.png";
   a.href = cv.toDataURL("image/png"); a.click(); mouse = m; draw();
 }
-if (DATA.items.length) select(0);
+// ---------- start: ?s=INTU opens that company (links from the home page's search box) ----------
+if (DATA.search) {
+  document.getElementById("srch").hidden = false;
+  setupSearch({input: document.getElementById("q"), results: document.getElementById("sres"),
+               indexUrl: DATA.search, onPick: e => openSym(e.s, e.f)});
+}
+const want = DATA.search ? new URLSearchParams(location.search).get("s") : null;
+const startAt = want ? DATA.items.findIndex(d => d.sym === want) : -1;
+if (startAt >= 0) { select(startAt); list.querySelector(".item.sel")?.scrollIntoView({block: "nearest"}); }
+else if (want) openSym(want).then(ok => { if (!ok && DATA.items.length) select(0); });
+else if (DATA.items.length) select(0);
 else document.getElementById("head").textContent = "No companies to chart.";
 </script></body></html>
 """
